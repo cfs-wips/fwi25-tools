@@ -386,10 +386,13 @@ mod_mapping_server <- function(id, tr, lang, cols, df) {
       
       # Datetime
       ch <- safe_choices(order_choices(cc, elig_dt))
+      datetime_guess <- find_col(cc, "Date (UTC)")
+      if (!nzchar(datetime_guess)) {
+        datetime_guess <- find_col(cc, c("datetime","timestamp","Time and Date","Date and Time",
+                                         "Date & Time","Time & Date","Datetime","DateTime"))
+      }
       sel <- safe_selected(
-        keep_or(input$col_datetime, cc,
-                find_col(cc, c("datetime","timestamp","Time and Date","Date and Time",
-                               "Date & Time","Time & Date","Datetime","DateTime"))),
+        keep_or(input$col_datetime, cc, datetime_guess),
         names(ch)
       )
       updateSelectInput(session, "col_datetime", choices = ch, selected = sel)

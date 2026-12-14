@@ -13,3 +13,5 @@ old_cffdrs.txt
 *.txt
 *.zip
 reactlog.json
+sites/*
+sites/shinylive/*
