@@ -80,28 +80,20 @@ mod_prepare_server <- function(
     guess_datetime_col <- function(dt) {
       nm <- names(dt)
       nmn <- vapply(nm, .norm, "", USE.NAMES = FALSE)
+      utc_col <- .find_col(dt, "Date (UTC)")
+      if (!is.null(utc_col)) return(utc_col)
+      typed_cols <- nm[vapply(dt, function(x) inherits(x, "POSIXt"), logical(1))]
+      if (length(typed_cols)) return(typed_cols[1])
       wanted <- c("datetime", "timestamp", "timeanddate", "dateandtime", "date_time", "timelocal", "localtime", "dt")
       for (i in seq_along(nm)) {
         if (nmn[i] %in% wanted) {
           return(nm[i])
         }
       }
-      try_formats <- c(
-        "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
-        "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M",
-        "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z"
-      )
-      safe_parse <- function(x) {
-        x2 <- gsub("\\s*\\([^)]*\\)\\s*$", "", x)
-        tryCatch(
-          suppressWarnings(as.POSIXct(x2, tz = "UTC", tryFormats = try_formats)),
-          error = function(e) rep(NA_real_, length(x2))
-        )
-      }
       for (col in nm) {
         x <- dt[[col]]
         if (!is.character(x)) next
-        parsed <- safe_parse(x)
+        parsed <- parse_char_timestamp(x, "UTC")
         good_frac <- sum(!is.na(parsed)) / max(1L, length(parsed))
         hour_var <- if (all(is.na(parsed))) FALSE else (length(unique(format(parsed, "%H"))) > 1)
         if (good_frac >= 0.80 && hour_var) {
@@ -118,7 +110,7 @@ mod_prepare_server <- function(
       hr <- .find_col(dt, c(.map_get(mapping$col_hour), "hr", "hour", "hh"))
       datetime <- NULL
       if (is.null(yr) || is.null(mon) || is.null(day) || is.null(hr)) {
-        datetime <- .find_col(dt, c(.map_get(mapping$col_datetime), "datetime", "timestamp", "timeanddate", "dateandtime", "date_time"))
+        datetime <- .find_col(dt, c(.map_get(mapping$col_datetime), "Date (UTC)", "datetime", "timestamp", "timeanddate", "dateandtime", "date_time"))
         if (is.null(datetime)) datetime <- guess_datetime_col(dt)
       }
       solrad <- .find_col(dt, c(.map_get(mapping$col_solrad), "solar radiation", "solar", "radiation", "shortwave"))
@@ -226,25 +218,17 @@ mod_prepare_server <- function(
       if (is.numeric(x)) {
         return(suppressWarnings(as.POSIXct(x, origin = "1970-01-01", tz = tz_safe)))
       }
-      ch <- tryCatch(as.character(x), error = function(e) rep(NA_character_, length(x)))
+      ch <- as.character(x)
       if (!length(ch)) {
         return(as.POSIXct(character(0), tz = tz_safe))
       }
       ch <- gsub("\\s*\\([^)]*\\)\\s*$", "", ch)
-      try_formats <- c(
-        "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
-        "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M",
-        "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z"
+      lubridate::parse_date_time(
+        ch,
+        orders = c("Ymd HMSz", "Ymd HMz", "Ymd HMS", "Ymd HM"),
+        tz = tz_safe,
+        quiet = TRUE
       )
-      res <- suppressWarnings(tryCatch(as.POSIXct(ch, tz = tz_safe, tryFormats = try_formats), error = function(e) NA))
-      if (inherits(res, "POSIXct")) {
-        return(res)
-      }
-      res2 <- suppressWarnings(tryCatch(as.POSIXct(ch, tz = "UTC", tryFormats = try_formats), error = function(e) NA))
-      if (inherits(res2, "POSIXct")) {
-        return(res2)
-      }
-      as.POSIXct(rep(NA_character_, length(ch)), tz = tz_safe)
     }
 
     canonize_time_columns <- function(dt, tz_string, cols) {
@@ -961,18 +945,11 @@ mod_prepare_server <- function(
       }
 
       if (has_dt) {
-        x2 <- gsub("\\s*\\([^)]*\\)\\s*$", "", as.character(dt[[rc$datetime]]))
-        parsed <- tryCatch(
-          suppressWarnings(as.POSIXct(x2, tz = tz_string, tryFormats = c(
-            "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
-            "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M",
-            "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z"
-          ))),
-          error = function(e) rep(NA_real_, nrow(dt))
-        )
+        dt <- dt_prepare_for_add(dt)
+        parsed <- parse_char_timestamp(dt[[rc$datetime]], tz_string)
         set_col(dt, "timestamp", parsed)
-        if (sum(!is.na(parsed)) == 0) {
-          return(list(kind = "hourly", seq_ok = NA, reasons = c(reasons, "datetime present but unparsable")))
+        if (anyNA(parsed)) {
+          return(list(kind = "hourly", seq_ok = FALSE, reasons = c(reasons, "datetime contains missing or unparsable values")))
         }
         data.table::setorderv(dt, "timestamp")
         d <- as.numeric(diff(dt$timestamp), units = "hours")
@@ -1197,14 +1174,19 @@ mod_prepare_server <- function(
       }
 
       if (det$kind == "hourly" && !isTRUE(det$seq_ok)) {
+        src <- apply_mapping_to_canonical(src, mapping, tz_string)
+        src <- canonize_time_columns(src, tz_string, resolve_cols(src))
+        if (!("timestamp" %in% names(src)) || anyNA(src$timestamp)) {
+          emit_err("hourly timestamps", simpleError("Missing or unparsable timestamps. Please correct the mapped date/time fields."))
+          raw_like_rv(data.frame())
+          daily_src_rv(NULL)
+          finished_at <- Sys.time()
+          t_total_ms <- as.numeric((proc.time() - t_total_start)[["elapsed"]]) * 1000
+          meta_rv(list(kind = "hourly", converted = FALSE, failed = TRUE, tz = tz_string, offset_policy = offset_policy, diurnal = dia, log = c(logs, "[Prepare][ERROR] Missing or unparsable timestamps."), t_detect_ms = t_detect_ms, t_convert_ms = 0.0, t_total_ms = t_total_ms, n_rows_in = n_rows_in, n_rows_out = 0L, station_count = station_count, run_id = run_id, started_at = started_at, finished_at = finished_at))
+          return()
+        }
         cols <- resolve_cols(src)
         src <- dt_prepare_for_add(src)
-        ts_src <- safe_posixct_YMDH(
-          src[[cols$yr]], src[[cols$mon]], src[[cols$day]],
-          gsub("[^0-9-]", "", as.character(src[[cols$hr]])),
-          tz_string
-        )
-        set_col(src, "timestamp", ts_src)
         set_col(src, "date", as.Date(src$timestamp, tz = tz_string))
         id_vec_src <- if (!is.null(cols$id) && cols$id %in% names(src)) src[[cols$id]] else rep.int("STN", nrow(src))
         day_stats <- src[, .(
