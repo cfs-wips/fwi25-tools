@@ -8,6 +8,7 @@ on:
 
 # Required by actions/deploy-pages@v4
 permissions:
+  contents: read
   pages: write
   id-token: write
 
@@ -20,6 +21,9 @@ jobs:
   build:
     name: Build site (Shinylive)
     runs-on: ubuntu-latest
+    env:
+      # Use the action-managed library, not the local renv project library.
+      RENV_CONFIG_AUTOLOADER_ENABLED: "FALSE"
 
     steps:
       - name: Checkout
@@ -31,26 +35,39 @@ jobs:
           r-version: release
           use-public-rspm: true
 
-      # === Option A: per-step fix so pak's helper inherits the library ===
-      - name: Resolve and install R deps with pak
+      - name: Install and cache R dependencies
+        uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          # This app is not an R package, so provide packages instead of deps::.
+          packages: |
+            any::shiny
+            any::shinylive
+            any::bslib
+            any::plotly
+            any::DT
+            any::jsonlite
+            any::lubridate
+            any::data.table
+            any::cffdrs
+            any::munsell
+          # Install runtime/build dependencies, not optional Suggests packages.
+          dependencies: 'NA'
+
+      - name: Locate Shinylive asset cache
+        id: shinylive-cache
         shell: Rscript {0}
         run: |
-          # Ensure pak and its helper subprocess see the same library
-          Sys.setenv(R_LIBS = .libPaths()[1])
+          cat(
+            paste0("path=", rappdirs::user_cache_dir("shinylive")), "\n",
+            paste0("version=", packageVersion("shinylive")), "\n",
+            file = Sys.getenv("GITHUB_OUTPUT"), append = TRUE, sep = ""
+          )
 
-          # Install pak if needed, then load it
-          if (!requireNamespace("pak", quietly = TRUE)) install.packages("pak")
-          library(pak, lib.loc = .libPaths()[1])
-
-          # If your app is an R package, you can use the package root (".")
-          # Otherwise, declare the deps explicitly or scan a manifest.
-          # Here, we compute deps and create a lockfile for reproducibility.
-          deps <- c("shiny", "shinylive", "bslib", "plotly", "DT",
-                    "jsonlite", "lubridate", "data.table", "cffdrs", "munsell")
-          pak::lockfile_create(deps, lockfile = ".github/pkg.lock", upgrade = FALSE)
-
-          # Install the dependencies
-          pak::pkg_install(deps)
+      - name: Cache Shinylive assets
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.shinylive-cache.outputs.path }}
+          key: ${{ runner.os }}-${{ runner.arch }}-shinylive-v1-${{ steps.shinylive-cache.outputs.version }}
 
       - name: Build Shinylive export to ./docs
         shell: bash

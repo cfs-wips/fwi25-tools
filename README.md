@@ -13,6 +13,25 @@ to the selected input time zone; timestamps without an offset are interpreted
 in that time zone. Check the column mappings after uploading. Files without
 latitude/longitude columns require manual coordinates.
 
+### GitHub Pages deployment
+
+The [deployment workflow](.github/workflows/deploy.yml) exports the app with
+Shinylive on pushes to `main` or via **Run workflow** in GitHub Actions.
+It caches installed R dependencies using `setup-r-dependencies` and caches
+Shinylive's downloaded asset bundle separately. The dependency cache is keyed
+by the runner OS, R version, architecture, and resolved package dependencies;
+the asset cache is keyed by the runner OS, architecture, and Shinylive package
+version. The app is exported afresh on every run.
+
+The build disables automatic `renv` activation so installation and export use
+the same action-managed R library. Local `renv` behavior is unchanged.
+Deployment dependencies are listed explicitly in the workflow; this build does
+not restore `renv.lock`. Add new app packages to that list when needed.
+Only required package dependencies are installed, excluding optional
+`Suggests` packages. The first run (or a cache miss after dependency/R updates)
+will still need to install packages and download assets. R setup runs on each
+build and is not covered by these caches.
+
 ### Input integration tests
 
 From the repository root, run:
